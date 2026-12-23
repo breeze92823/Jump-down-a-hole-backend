@@ -2,6 +2,7 @@ import assert from "assert";
 import type { ColyseusTestServer } from "@colyseus/testing";
 
 import type appConfig from "../src/app.config.js";
+import { __setAdRewardForTest } from "../src/boxity.js";
 import { __setPlayersForTest, type PlayerDoc } from "../src/db.js";
 import { __resetLeaderboardForTest } from "../src/leaderboard.js";
 import { WorldState } from "../src/rooms/schema/WorldState.js";
@@ -25,7 +26,7 @@ describe("world room", () => {
   async function join(r: any, options: object) {
     const c = await colyseus.connectTo(r, {});
     const log: [string, any][] = [];
-    for (const type of ["save", "fresh", "guest", "ok", "offline", "moved", "board"]) c.onMessage(type, (m: any) => log.push([type, m]));
+    for (const type of ["save", "guest", "ok", "offline", "moved", "board", "adOk", "video", "events"]) c.onMessage(type, (m: any) => log.push([type, m]));
     const got = (type: string) => log.filter(([t]) => t === type).map(([, m]) => m);
     c.send("identify", options);
     const me = {
@@ -43,30 +44,78 @@ describe("world room", () => {
     return me;
   }
 
-  it("starts a new account from the browser's save, once, and stores every command", async () => {
+  it("starts a new account from nothing and stores every command", async () => {
     const db = fakePlayers();
     __setPlayersForTest(db);
-    const me = await join(await room(), { userId: "ann", username: "Ann<b>" });
-    await until(() => me.got("fresh").length);
-    me.game = new Game({ ...newSave(Date.now(), 9), money: 500 });
-    me.c.send("adopt", { save: me.game.save });
+    const me = await join(await room(), { token: "dev:ann", username: "Ann<b>" });
     await until(() => me.got("save").length);
-    me.play({ do: "weight" });
+    me.game = new Game(me.got("save")[0].save);
+    assert.strictEqual(me.game.save.money, 0);
     me.play({ do: "dive" });
-    await until(() => me.got("ok").length === 2);
-    assert.strictEqual(me.got("ok")[1].sum, sumOf(me.game.save));
-    await until(() => db.docs.get("ann")?.save.seq === 2);
-    assert.strictEqual(db.docs.get("ann").save.toughness, 1);
+    await until(() => me.got("ok").length === 1);
+    assert.strictEqual(me.got("ok")[0].sum, sumOf(me.game.save));
+    await until(() => db.docs.get("ann")?.save.seq === 1);
     assert.strictEqual(db.docs.get("ann").username, "Annb");
-    me.c.send("adopt", { save: { ...newSave(Date.now(), 1), money: 1e12 } });
-    await sleep(60);
-    assert.ok(db.docs.get("ann").save.money < 1000, "a second adopt is ignored");
+  });
+
+  it("never takes an id from the client, and stores nothing for a bad token", async () => {
+    const db = fakePlayers([saved("vic", { money: 5 })]);
+    __setPlayersForTest(db);
+    const r = await room();
+    const me = await join(r, { userId: "vic" });
+    await until(() => me.got("guest").length);
+    assert.strictEqual(me.got("save").length, 0);
+  });
+
+  it("pays a rewarded ad only after verifying it", async () => {
+    const db = fakePlayers([saved("ray")]);
+    __setPlayersForTest(db);
+    __setAdRewardForTest(async (token) => ({ valid: token === "good", userId: "ray", placement: "free-money" }));
+    const me = await join(await room(), { token: "dev:ray" });
+    await until(() => me.got("save").length);
+    me.game = new Game(me.got("save")[0].save);
+    me.send({ do: "bonus" }, 1);
+    await until(() => me.got("save").length === 2);
+    assert.strictEqual(me.got("save")[1].why, "no-ad");
+    me.c.send("ad", { token: "bad" });
+    me.c.send("ad", { token: "good" });
+    await until(() => me.got("adOk").length === 1);
+    me.play({ do: "bonus" });
+    await until(() => db.docs.get("ray").save.money > 0);
+    __setAdRewardForTest(null);
+  });
+
+  it("gives six players a plot each, and relays what they look like", async () => {
+    const r = await room();
+    const all = [];
+    for (let i = 0; i < 6; i++) all.push(await join(r, { username: `P${i}` }));
+    const players = (r.state as WorldState).players;
+    await until(() => players.size === 6);
+    assert.deepStrictEqual([...players.values()].map((p) => p.plot).sort(), [0, 1, 2, 3, 4, 5]);
+    await assert.rejects(colyseus.sdk.joinById(r.roomId));
+    const me = all[0];
+    me.c.send("look", { k: "o1", e: { hatId: "12", bad: {} }, p: { height: 1.2 } });
+    me.c.send("base", { s: [{ i: "nonsense" }, { i: "e0-0", z: 1, f: 1798000000000, u: 1798000060000 }], o: 2, t: 3, r: 1, pets: [{ n: 1, id: "nonsense" }] });
+    me.c.send("move", { x: 1, y: 0, z: 2, yaw: 1, speed: 8, vy: 0, flags: 1, layer: 0, egg: "<x>", emote: "000000000000000000000e01" });
+    const p = players.get(me.c.sessionId)!;
+    await until(() => p.look && p.base && p.z === 2);
+    assert.deepStrictEqual(JSON.parse(p.look), { k: "o1", e: { hatId: "12" }, p: { height: 1.2 } });
+    assert.deepStrictEqual(JSON.parse(p.base).pets, []);
+    assert.strictEqual(JSON.parse(p.base).s[1].u, 1798000060000, "egg timers are times in ms");
+    assert.strictEqual(p.egg, "");
+    assert.strictEqual(p.emote, "000000000000000000000e01");
+    // A place freed is a plot free again.
+    await all[2].c.leave();
+    await until(() => players.size === 5);
+    await join(r, {});
+    await until(() => players.size === 6);
+    assert.deepStrictEqual([...players.values()].map((q) => q.plot).sort(), [0, 1, 2, 3, 4, 5]);
   });
 
   it("does nothing twice, and corrects a client that is wrong", async () => {
     const db = fakePlayers([saved("bob", { money: 1000 })]);
     __setPlayersForTest(db);
-    const me = await join(await room(), { userId: "bob" });
+    const me = await join(await room(), { token: "dev:bob" });
     await until(() => me.got("save").length);
     me.game = new Game(me.got("save")[0].save);
     me.play({ do: "weight" });
@@ -87,7 +136,7 @@ describe("world room", () => {
 
   it("does not let a clock run ahead", async () => {
     __setPlayersForTest(fakePlayers([saved("cat")]));
-    const me = await join(await room(), { userId: "cat" });
+    const me = await join(await room(), { token: "dev:cat" });
     await until(() => me.got("save").length);
     me.send({ do: "free" }, 1, Date.now() + 1e9);
     me.send({ do: "free" }, 2, Date.now() + 2e9);
@@ -99,17 +148,16 @@ describe("world room", () => {
     const db = fakePlayers();
     __setPlayersForTest(db);
     const r = await room();
-    const guest = await join(r, { userId: "guest-1", username: "G" });
+    const guest = await join(r, { username: "G" });
     await until(() => guest.got("guest").length);
-    guest.c.send("adopt", { save: newSave(Date.now(), 1) });
     guest.c.send("do", { seq: 1, at: Date.now(), c: { do: "tick" } });
     await sleep(60);
     assert.strictEqual(db.docs.size, 0);
     // Signs in halfway
-    guest.c.send("identify", { userId: "dan", username: "Dan" });
-    await until(() => guest.got("fresh").length);
+    guest.c.send("identify", { token: "dev:dan", username: "Dan" });
+    await until(() => guest.got("save").length);
     __setPlayersForTest(null);
-    const other = await join(r, { userId: "eve" });
+    const other = await join(r, { token: "dev:eve" });
     await until(() => other.got("guest").length);
   });
 
@@ -117,9 +165,9 @@ describe("world room", () => {
     const db = fakePlayers([saved("fay", { money: 1000 })]);
     __setPlayersForTest(db);
     const r = await room();
-    const old = await join(r, { userId: "fay" });
+    const old = await join(r, { token: "dev:fay" });
     await until(() => old.got("save").length);
-    const now = await join(r, { userId: "fay" });
+    const now = await join(r, { token: "dev:fay" });
     await until(() => now.got("save").length && old.got("moved").length);
     now.game = new Game(now.got("save")[0].save);
     now.play({ do: "weight" });
@@ -135,24 +183,24 @@ describe("world room", () => {
     const db = fakePlayers([saved("gus", { money: 77 })]);
     db.broken = true;
     __setPlayersForTest(db);
-    const me = await join(await room(), { userId: "gus" });
+    const me = await join(await room(), { token: "dev:gus" });
     await until(() => me.got("offline").length);
     db.broken = false;
-    me.c.send("adopt", { save: newSave(Date.now(), 1) });
+    me.c.send("do", { seq: 1, at: Date.now(), c: { do: "tick" } });
     await sleep(60);
     assert.strictEqual(db.docs.get("gus").save.money, 77);
   });
 
   it("ranks by dives it has judged itself", async () => {
     __setPlayersForTest(fakePlayers([saved("hal", { best: 9999 }, 0), saved("ida", {}, 300), saved("jon", {}, 450)]));
-    const me = await join(await room(), { userId: "guest-2" });
+    const me = await join(await room(), {});
     await until(() => me.got("board").length);
     assert.deepStrictEqual(me.got("board")[0].rows, [{ name: "jon", depth: 450 }, { name: "ida", depth: 300 }]);
   });
 
   it("shows everybody's depth, within reason", async () => {
     const r = await room();
-    const me = await join(r, { userId: "guest-3", username: "Kim", pfp: "javascript:alert(1)" });
+    const me = await join(r, { username: "Kim", pfp: "javascript:alert(1)" });
     me.c.send("depth", { m: 120 });
     await until(() => (r.state as WorldState).players.get(me.c.sessionId)?.depth === 120);
     const p = (r.state as WorldState).players.get(me.c.sessionId)!;

@@ -1,6 +1,7 @@
-export const ROOM_MAX_CLIENTS = 50; // read by .github/workflows/deploy.yml
+export const ROOM_MAX_CLIENTS = 6; // one plot each; // read by .github/workflows/deploy.yml
 
 // Longest accepted strings.
+export const GAME_SLUG = "jump-down-a-hole";
 export const NAME_MAX = 32;
 export const PFP_MAX_LEN = 512; // profile picture URL (Bloxity `pfp`), relayed for the depth bar
 
@@ -24,5 +25,3 @@ export const LAZY_SAVE_MS = 5000;
 export const LEADERBOARD_SIZE = 6; // rows on the Hub's boards
 export const LEADERBOARD_EVERY_MS = 60 * 1000;
 
-// The client's per-browser id for players who are not signed in to Bloxity. Guests are never stored.
-export const GUEST_ID_PREFIX = "guest-";

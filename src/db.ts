@@ -10,6 +10,7 @@ export interface PlayerDoc {
   username: string; // display name as of the last write
   save: Save; // the whole game, see rules/game.ts
   record: number; // m, deepest dive this server has judged itself: what the leaderboard shows
+  videos?: number; // videos watched toward the next video item
   session: string; // the one connection that may write; a newer one takes over
   updatedAt: Date;
 }

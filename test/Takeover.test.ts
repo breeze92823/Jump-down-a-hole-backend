@@ -28,7 +28,7 @@ describe("taking over after a dropped line", () => {
     const a: any = await colyseus.connectTo(room, {});
     const got = listen(a);
     a.reconnection.minUptime = 0;
-    a.send("identify", { userId: "zoe" });
+    a.send("identify", { token: "dev:zoe" });
     await until(() => got.includes("save"));
     a.connection.close();
     await until(() => got.includes("reconnect"), 5000);
@@ -36,7 +36,7 @@ describe("taking over after a dropped line", () => {
     await until(() => got.includes("ok"));
     const b: any = await colyseus.connectTo(room, {});
     const gotB = listen(b);
-    b.send("identify", { userId: "zoe" });
+    b.send("identify", { token: "dev:zoe" });
     await until(() => gotB.includes("save"));
     await sleep(300);
     console.log("      older:", got.join(", "), "| newer:", gotB.join(", "));

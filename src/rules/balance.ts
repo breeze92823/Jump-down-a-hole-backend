@@ -209,3 +209,6 @@ export const WINS_SHOP: WinsItem[] = [
   { name: 'Hatching station 8', wins: 1_500, fromLayer: 22 },
   { name: 'Deep Breath: tools ready sooner', wins: 1_700, fromLayer: 23 },
 ]
+
+// Rewarded ads pay in money: this many times the free-money pad's amount.
+export const AD_REWARD = { video: 3, crate: 12 }
