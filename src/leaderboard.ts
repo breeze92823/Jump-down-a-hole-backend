@@ -1,80 +1,41 @@
-import { LEADERBOARD_EVERY_MS, LEADERBOARD_SIZE, LEADERBOARD_STATS, type LeaderboardStat } from "./constants.js";
+import { LEADERBOARD_EVERY_MS, LEADERBOARD_SIZE } from "./constants.js";
 import { getPlayers } from "./db.js";
 
-// The plaza's four leaderboard boards (client plaza.js): the top LEADERBOARD_SIZE saved players by
-// rebirths, Wins (trophies), Power (energy) and playtime, read from every saved doc. The top lists
-// are one shared cache per process (every room reads it), refreshed at most every
-// LEADERBOARD_EVERY_MS; each player's own rank is counted per refresh. Guests are never saved, so
-// they never appear (their rank is null).
-
+// The Hub's BEST DEPTH boards: the deepest dives this server has judged. One cached list per
+// process, read again at most every LEADERBOARD_EVERY_MS.
 export interface LeaderRow {
   name: string;
-  value: number;
+  depth: number;
 }
-export type Boards = Record<LeaderboardStat, LeaderRow[]>;
-export type Ranks = Record<LeaderboardStat, number | null>;
 
-const empty = (): Boards => Object.fromEntries(LEADERBOARD_STATS.map((s): [string, LeaderRow[]] => [s, []])) as unknown as Boards;
+let cache: { at: number; rows: LeaderRow[] } = { at: -Infinity, rows: [] };
+let inflight: Promise<LeaderRow[]> | null = null;
 
-let cache: { at: number; boards: Boards } = { at: -Infinity, boards: empty() };
-let inflight: Promise<Boards> | null = null;
-
-// Top lists, from the cache while fresh. Never throws: no database / a failed read keeps the last lists.
-export function topBoards(now = Date.now()): Promise<Boards> {
-  if (now - cache.at < LEADERBOARD_EVERY_MS) return Promise.resolve(cache.boards);
-  return (inflight ??= readBoards()
-    .then((boards) => {
-      cache = { at: Date.now(), boards };
-      return boards;
+// Never throws: without a database, or after a failed read, it keeps the last list.
+export function topDepths(now = Date.now()): Promise<LeaderRow[]> {
+  if (now - cache.at < LEADERBOARD_EVERY_MS) return Promise.resolve(cache.rows);
+  return (inflight ??= read()
+    .then((rows) => {
+      cache = { at: Date.now(), rows };
+      return rows;
     })
     .catch((err) => {
       console.warn("[leaderboard] read failed", err);
       cache.at = Date.now(); // don't hammer a failing database
-      return cache.boards;
+      return cache.rows;
     })
     .finally(() => (inflight = null)));
 }
 
-async function readBoards(): Promise<Boards> {
+async function read(): Promise<LeaderRow[]> {
   const players = getPlayers();
-  if (!players) return empty();
-  const boards = empty();
-  await Promise.all(
-    LEADERBOARD_STATS.map(async (stat) => {
-      const docs = await players
-        .find({ [stat]: { $gt: 0 } }, { projection: { username: 1, [stat]: 1 } })
-        .sort({ [stat]: -1 })
-        .limit(LEADERBOARD_SIZE)
-        .toArray();
-      boards[stat] = docs.map((d) => ({ name: d.username || "Player", value: Number(d[stat]) || 0 }));
-    }),
-  );
-  return boards;
+  if (!players) return [];
+  const docs = await players.find({ record: { $gt: 0 } }, { projection: { username: 1, record: 1 } }).sort({ record: -1 }).limit(LEADERBOARD_SIZE).toArray();
+  return docs.map((d) => ({ name: d.username || "Player", depth: d.record }));
 }
 
-// A saved player's place on each board (1 = top), null when it has no score there or can't be read.
-export async function ranksOf(userId: string): Promise<Ranks> {
-  const ranks = Object.fromEntries(LEADERBOARD_STATS.map((s): [string, null] => [s, null])) as unknown as Ranks;
-  const players = getPlayers();
-  if (!userId || !players) return ranks;
-  try {
-    const doc = await players.findOne({ _id: userId }, { projection: Object.fromEntries(LEADERBOARD_STATS.map((s): [string, number] => [s, 1])) });
-    if (!doc) return ranks;
-    await Promise.all(
-      LEADERBOARD_STATS.map(async (stat) => {
-        const v = Number(doc[stat]);
-        if (!(v > 0)) return;
-        ranks[stat] = (await players.countDocuments({ [stat]: { $gt: v } })) + 1;
-      }),
-    );
-  } catch (err) {
-    console.warn("[leaderboard] rank read failed", err);
-  }
-  return ranks;
-}
-
-// Test-only: forget the cached lists.
+// Test-only: forget the cached list.
 export function __resetLeaderboardForTest(): void {
-  cache = { at: -Infinity, boards: empty() };
+  cache = { at: -Infinity, rows: [] };
   inflight = null;
 }
