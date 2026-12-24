@@ -1,5 +1,5 @@
 // Copied from the game (src/hole/economy.ts) by `npm run sync-rules`. Do not edit here.
-import { CONTENT, DIVE, EGGS, FARM, HOLE_END, LAYERS, LINES, SHARE, TOUGHNESS, WINS, WORLDS } from './balance.js'
+import { CONTENT, DARE, DIVE, EGGS, FARM, HOLE_END, LAYERS, LINES, SHARE, TOUGHNESS, WINS, WORLDS } from './balance.js'
 import type { Line } from './balance.js'
 
 // The rules behind balance.ts. Pure: no three.js, DOM, physics or clock, so the
@@ -24,7 +24,7 @@ export const isWorldEnd = (layer: number): boolean => LAYERS[layer + 1]?.world !
 export const isWorldStart = (layer: number): boolean => layer === 0 || isWorldEnd(layer - 1)
 
 // --- Upgrades --------------------------------------------------------------------
-// Total Strength + Armour levels that open the layer after this one.
+// Total Strength + Armour levels recommended for reaching this layer's bottom.
 export const toughnessGate = (layer: number): number => {
   let n = 0
   for (let i = 0; i <= layer; i++) n += LAYERS[i].toughness
@@ -81,20 +81,48 @@ export const farmFactor = (farmLevel: number): number => 1 + FARM.perLevel * far
 // What the collector holds when full.
 export const farmStore = (rate: number): number => rate * FARM.storeMinutes * 60
 
+// --- Deeper than the weights are good for -----------------------------------------------
+// How much of what a layer recommends is there: 1 = all of it, 0 = only what the layers
+// above asked for, below 0 = not even that.
+export const readiness = (layer: number, toughness: number): number =>
+  isFree(layer) ? 1 : Math.min(1, (toughness - (layer ? toughnessGate(layer - 1) : 0)) / LAYERS[layer].toughness)
+// Share of the shaft down to which resting heals and nothing hurts more than usual.
+export function safeReach(layer: number, toughness: number): number {
+  const ready = readiness(layer, toughness)
+  if (ready >= 1) return Infinity
+  return Math.max(DARE.least, ready > 0 ? DARE.safe + DARE.more * ready : DARE.safe * (1 + ready))
+}
+// 0 = as safe as anywhere .. 1 = deep down with none of the layer's weights (more without the last one's).
+export const perilAt = (layer: number, toughness: number, reach: number): number => Math.sqrt(1 - readiness(layer, toughness)) * clamp01((reach - safeReach(layer, toughness)) / DARE.fade)
+// x on all damage at `reach`.
+export const strainAt = (layer: number, toughness: number, reach: number): number => 1 + DARE.strain * perilAt(layer, toughness, reach)
+// x on the healing of a rest at `reach`.
+export const restAt = (layer: number, toughness: number, reach: number): number => clamp01(1 - (reach - safeReach(layer, toughness)) / DARE.fade)
+// Share of a layer's Money someone can carry. Whoever skips weights earns per minute what their
+// own depth pays, or a little less: going ahead must not make the old weights cheap.
+export function carryShare(layer: number, toughness: number): number {
+  if (layer === 0 || isFree(layer - 1)) return 1
+  let own = 0
+  let index = toughness
+  while (own < layer && index >= LAYERS[own].toughness) index -= LAYERS[own++].toughness
+  if (own >= layer) return 1
+  const { income, toughness: levels, dive } = LAYERS[own]
+  const longer = (LAYERS[layer].dive + DIVE.resultSeconds) / (dive + DIVE.resultSeconds)
+  return Math.min(1, (DARE.carry * longer * income * (LAYERS[own + 1].income / income) ** (index / levels)) / LAYERS[layer].income)
+}
+
 // --- Opening a layer -----------------------------------------------------------------
+// Reaching the bottom is enough, everywhere. Only a world's boss has to be beaten on top.
+export const isFree = (layer: number): boolean => layer < CONTENT.freeLayers
 export interface GateState {
   checkpoint: boolean // reached the end of the current layer
-  toughness: number
-  challenges: number // finished in the current layer
   bossBeaten: boolean
 }
-export type GateNeed = 'checkpoint' | 'toughness' | 'challenges' | 'boss'
+export type GateNeed = 'checkpoint' | 'boss'
 // What still keeps the layer after `layer` closed.
 export function missingFor(layer: number, s: GateState): GateNeed[] {
   const need: GateNeed[] = []
   if (!s.checkpoint) need.push('checkpoint')
-  if (s.toughness < toughnessGate(layer)) need.push('toughness')
-  if (s.challenges < CONTENT.challengesNeeded) need.push('challenges')
   if (isWorldEnd(layer) && !s.bossBeaten) need.push('boss')
   return need
 }

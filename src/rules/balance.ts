@@ -32,7 +32,7 @@ const at = (h: number, m: number): number => h * 60 + m
 export const LAYERS: Layer[] = [
   // World 1: The Living Earth
   { name: 'Root Hollow', world: 1, from: 0, opensAt: at(0, 0), shaft: 500, dive: 42, income: 130, toughness: 3, price: 0.59, mechanic: 'Breakable stumps', material: 'wood', pets: [['Root Mouse', 'rodent'], ['Twig Ant', 'insect'], ['Acorn Squirrel', 'rodent'], ['Moss Owl', 'bird']] },
-  { name: 'Burrow City', world: 1, from: 500, opensAt: at(0, 10), shaft: 700, dive: 50, income: 220, toughness: 9, price: 2.65, mechanic: 'Side tunnels', material: 'earth', pets: [['Digger Mole', 'rodent'], ['Burrow Rabbit', 'hopper'], ['Lantern Badger', 'beast'], ['Mayor Hedgehog', 'rodent']] },
+  { name: 'Burrow City', world: 1, from: 500, opensAt: at(0, 5), shaft: 700, dive: 50, income: 220, toughness: 9, price: 2.65, mechanic: 'Side tunnels', material: 'earth', pets: [['Digger Mole', 'rodent'], ['Burrow Rabbit', 'hopper'], ['Lantern Badger', 'beast'], ['Mayor Hedgehog', 'rodent']] },
   { name: 'Mushroom Glow', world: 1, from: 1_500, opensAt: at(0, 40), shaft: 1_050, dive: 75, income: 370, toughness: 10, price: 3.07, mechanic: 'Bouncing', material: 'mushroom', pets: [['Cap Snail', 'blob'], ['Bounce Frog', 'hopper'], ['Glow Newt', 'serpent'], ['Truffle Boar', 'beast']] },
   { name: 'Spider Silk Chasm', world: 1, from: 3_000, opensAt: at(1, 30), shaft: 1_400, dive: 100, income: 630, toughness: 14, price: 2.82, mechanic: 'Sticky webs, slingshots', material: 'silk', pets: [['Silk Spider', 'spider'], ['Dust Moth', 'insect'], ['Web Weevil', 'insect'], ['Velvet Tarantula', 'spider']] },
   // World 2: The Hidden Deep
@@ -90,6 +90,9 @@ export const DIVE = {
   // the toughness in hand nobody needs more than 5 tries for a checkpoint.
   gritPerTry: 0.08,
   gritTries: 5, // the fifth always gets there
+  // Until a free layer (CONTENT.freeLayers) was cleared, every dive so far takes away this
+  // much damage, so a newcomer without any upgrade is through within a few tries.
+  firstGrit: 0.17,
   // One small goal inside every dive ("smash 12 stumps"); progress is kept.
   bounty: 0.06, // extra loot of that dive
   comboBonus: 0.18, // most extra loot perfect play can add
@@ -97,9 +100,25 @@ export const DIVE = {
   kind: { push: 1, challenge: 0.95, mastery: 1, hunt: 0.9, trial: 0.9, explore: 0.85, boss: 1.3 },
 }
 
+// --- Going deeper than the weights are good for ---------------------------------
+// Nothing but a layer's bottom (and a world's boss) opens the next one. Weights are only
+// recommended: toughnessGate(layer) for a layer's bottom. Without them it is this hard.
+export const DARE = {
+  // Share of the shaft in which someone who just arrived, with the weights of all layers above,
+  // is still fine; almost all of this layer's weights add `more`, and it shrinks without the last one's.
+  safe: 0.5,
+  more: 0.1,
+  least: 0.15,
+  fade: 0.06, // below it, over this share of the shaft, resting stops healing...
+  strain: 14, // ...all damage grows by this much with none of the layer's weights, less with some...
+  soft: 2.8, // ...and landings hurt from this much less speed on (m/s): braking alone is not enough
+  carry: 0.85, // Money per minute, against diving where the weights are good for
+  badge: 0.5, // Daredevil: a bottom reached with less than this share of the layer's weights
+}
+
 // --- Money upgrades ------------------------------------------------------------
-// Strength and Armour share one pool ("toughness"): a layer opens on their SUM,
-// so mixing them freely can never leave a player stuck.
+// Strength and Armour share one pool ("toughness"): a layer recommends a SUM of them,
+// so mixing them freely can never leave a player behind.
 export type Line = 'airControl' | 'magnet' | 'luck' | 'lootValue' | 'combo' | 'petPower' | 'farm'
 export const TOUGHNESS = {
   startHp: 100,
@@ -131,6 +150,7 @@ export const FARM = {
   storeMinutes: 10,
   perLevel: 0.02,
   offlineRate: 0.5,
+  carry: 1.5, // power of carryShare() for pets from layers the weights are not good for yet
   giftSeconds: 120, // income a pet leaves behind when a better one takes its place
 }
 
@@ -138,7 +158,7 @@ export const FARM = {
 export const SHARE = { dive: 0.6, boss: 0.12, pets: 0.12, gym: 0.08, secrets: 0.08 }
 export const CONTENT = {
   challenges: 5,
-  challengesNeeded: 3,
+  freeLayers: 1, // these (Root Hollow) are easy for everybody and ask for no weights at all
   firstLayerEase: 2, // challenges of Root Hollow go this much faster
   masteryLevels: 3,
   secrets: 3,
@@ -148,7 +168,7 @@ export const CONTENT = {
   muralPieces: 4, // entries that complete a mural: a story chapter and a reward
   rareEvents: 1,
   bossPhases: 3,
-  bossTries: 5, // the boss tires after each loss; the fifth try always wins
+  bossTries: 5, // with the recommended weights the boss tires after each loss; the fifth try always wins
   maxSameDives: 5,
   sealFromLayer: 17, // longer layers get a seal half-way as a big goal of 2-3 hours at most
   hintMinutes: 12, // nothing new for this long: the next discovery shows itself
@@ -183,6 +203,7 @@ export const WINS = {
   hunt: 3,
   record: 1, // per tenth of a layer reached for the first time
   perfect: 0.5, // per perfect landing
+  dare: 10, // a Daredevil badge, once per layer
 }
 export interface WinsItem {
   name: string

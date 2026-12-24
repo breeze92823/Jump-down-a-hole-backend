@@ -2,8 +2,8 @@ import assert from "assert";
 
 import { LAYERS, WORLDS } from "../src/rules/balance.js";
 import { challengesOf } from "../src/rules/catalog.js";
-import { toughnessGate } from "../src/rules/economy.js";
-import { Game, bankAt, farmRate, fromOldSaves, hpCap, newSave, readSave, sumOf, wildEggs, type Command, type DiveReport } from "../src/rules/game.js";
+import { carryShare, missingFor, readiness, restAt, strainAt, toughnessGate } from "../src/rules/economy.js";
+import { Game, bankAt, bossTired, bossWaits, challengesDone, farmRate, fromOldSaves, gritOf, hpCap, newSave, readSave, sumOf, wildEggs, type Command, type DiveReport, type Save } from "../src/rules/game.js";
 
 const T = 1_800_000_000_000;
 const report = (more: Partial<DiveReport> = {}): DiveReport => ({ fallen: 100, points: 20, tally: { smash: 2, coins: 10, near: 1, perfect: 0, combo: 4, ring: 0, stomp: 0 }, out: false, egg: -1, found: [], hits: 0, ...more });
@@ -101,8 +101,10 @@ describe("rules", () => {
         assert.strictEqual(p.run({ do: "end", ...report({ fallen: 300, hits: 3 }) }, 60_000), null);
         continue;
       }
+      // Plays the way most will: all weights and some challenges before the last stretch.
+      const done = s().toughness >= toughnessGate(layer) && challengesDone(s(), layer) >= 3;
       const feats = { smash: 60, coins: 400, near: 20, perfect: 8, combo: 60, ring: 20, stomp: 12 };
-      assert.strictEqual(p.dive({ fallen: LAYERS[layer].shaft, tally: feats, egg: 0, points: 900 }, 200), null);
+      assert.strictEqual(p.dive({ fallen: LAYERS[layer].shaft * (done ? 1 : 0.95), tally: feats, egg: 0, points: 900 }, 200), null);
       for (let i = 0; i < 8; i++) p.run({ do: "place", slot: i, station: i });
       for (let i = 0; i < 8; i++) p.run({ do: "hatch", station: i }, 20_000);
       p.run({ do: "collect" });
@@ -116,6 +118,95 @@ describe("rules", () => {
     assert.strictEqual(s().layer, 0);
     assert.strictEqual(s().again, 1);
     assert.ok(s().pets.length > 0);
+  });
+
+  it("opens every layer for reaching the bottom alone, but a new world only after its boss", () => {
+    const p = fresh();
+    const seen: number[] = [];
+    p.g.on((e) => e.type === "opened" && seen.push(e.layer));
+    const none = { ...report().tally, smash: 0, coins: 0, near: 0, combo: 0 };
+    p.dive({ fallen: LAYERS[0].shaft, out: true, tally: none });
+    assert.strictEqual(p.s().layer, 0, "knocked out at the bottom is not reaching it");
+    for (let layer = 0; layer < 4; layer++) p.dive({ fallen: LAYERS[layer].shaft, tally: none }, 200);
+    // Not one weight, not one challenge, and down in the world's last layer.
+    assert.deepStrictEqual([p.s().layer, p.s().start, p.s().toughness, seen], [3, 3, 0, [1, 2, 3]]);
+    assert.ok(bossWaits(p.s()));
+    // It may be left alone to earn first, which opens nothing.
+    p.dive({ fallen: LAYERS[3].shaft, tally: none }, 200);
+    assert.strictEqual(p.s().layer, 3);
+    assert.strictEqual(p.run({ do: "dive", boss: true }), null);
+    assert.strictEqual(p.run({ do: "end", ...report({ fallen: 300, hits: 3, tally: none }) }, 60_000), null);
+    assert.deepStrictEqual([p.s().layer, p.s().bosses, p.s().toughness], [4, 1, 0]);
+    for (let layer = 0; layer < LAYERS.length; layer++) {
+      assert.deepStrictEqual(missingFor(layer, { checkpoint: false, bossBeaten: false }), ["checkpoint", ...(layer % 4 === 3 ? ["boss"] : [])]);
+      assert.deepStrictEqual(missingFor(layer, { checkpoint: true, bossBeaten: true }), []);
+    }
+  });
+
+  it("goes on paying for challenges left behind", () => {
+    const p = fresh();
+    p.dive({ fallen: LAYERS[0].shaft });
+    p.run({ do: "start", layer: 0 });
+    const wins = p.s().wins;
+    p.dive({ fallen: 100, tally: { smash: 60, coins: 400, near: 20, perfect: 0, combo: 60, ring: 20, stomp: 12 } }, 200);
+    assert.ok(p.s().challenges[0].some((n, i) => n >= challengesOf(0)[i].goal));
+    assert.ok(p.s().wins > wins);
+  });
+
+  it("is harder without the recommended weights, in every layer, and as ever with them", () => {
+    for (let layer = 1; layer < LAYERS.length; layer++) {
+      const [before, all] = [toughnessGate(layer - 1), toughnessGate(layer)];
+      assert.strictEqual(readiness(layer, all), 1);
+      assert.deepStrictEqual([strainAt(layer, all, 1), restAt(layer, all, 1), carryShare(layer, before)], [1, 1, 1]);
+      let last = Infinity;
+      for (let t = 0; t <= all; t++) {
+        const now = strainAt(layer, t, 1);
+        assert.ok(now <= last && (t === all || (now > 1 && restAt(layer, t, 1) === 0)));
+        last = now;
+        assert.ok(carryShare(layer, t) > 0 && carryShare(layer, t) <= 1);
+      }
+      // The upper part is no worse than ever for whoever arrives with the weights so far.
+      assert.deepStrictEqual([strainAt(layer, before, 0.45), restAt(layer, before, 0.45)], [1, 1]);
+    }
+    assert.strictEqual(strainAt(0, 0, 1), 1, "Root Hollow is easy for everybody");
+  });
+
+  it("helps after failed tries only with the recommended weights", () => {
+    const s = { ...newSave(T, 1), layer: 3, start: 3, clears: [1, 1, 1, 1], tries: 9, bossTries: 9 } as Save;
+    assert.deepStrictEqual([gritOf(s, 3), gritOf(s, 3, true), bossTired(s)], [0, 0, 0]);
+    s.toughness = toughnessGate(3);
+    assert.ok(gritOf(s, 3) > 0.3 && gritOf(s, 3, true) > 0.6);
+    assert.strictEqual(bossTired(s), 4);
+  });
+
+  it("pays less Money to those who skip weights, and Wins and a badge once", () => {
+    const paid = (toughness: number) => {
+      const p = fresh();
+      Object.assign(p.s(), { layer: 2, start: 2, clears: LAYERS.map((_, i) => (i < 2 ? 1 : 0)), toughness });
+      p.dive({ fallen: 600 }, 200);
+      return p.s().money;
+    };
+    assert.ok(paid(0) < paid(2) && paid(2) < paid(12) && paid(12) === paid(22));
+    const p = fresh();
+    const dares: boolean[] = [];
+    p.g.on((e) => e.type === "dive" && dares.push(e.result.dare));
+    p.dive({ fallen: LAYERS[0].shaft });
+    p.dive({ fallen: LAYERS[1].shaft });
+    assert.deepStrictEqual([dares, p.s().dares], [[false, true], 2]);
+    p.run({ do: "start", layer: 1 });
+    p.dive({ fallen: LAYERS[1].shaft });
+    assert.strictEqual(dares[2], false);
+    assert.strictEqual(readSave(JSON.parse(JSON.stringify(p.s())), p.now())!.dares, 2);
+  });
+
+  it("lets older saves that wait for weights or challenges go on, with all they own", () => {
+    for (const layer of [0, 1, 5]) {
+      const old: any = { ...newSave(T, 3), layer, start: layer, clears: LAYERS.map((_, i) => (i <= layer ? 2 : 0)), reach: LAYERS.map((_, i) => (i <= layer ? 1 : 0)), best: 500, money: 77, wins: 9, toughness: 1, hp: 115, dives: 8, bosses: layer > 3 ? 1 : 0 };
+      delete old.dares; // from before there were any
+      const g = new Game(readSave(JSON.parse(JSON.stringify(old)), T)!);
+      assert.strictEqual(g.run({ do: "tick" }, T + 1000), null);
+      assert.deepStrictEqual([g.save.layer, g.save.money, g.save.wins, g.save.toughness, g.save.hp, g.save.clears[layer], g.save.dares], [layer + 1, 77, 9, 1, 115, 2, 0]);
+    }
   });
 
   it("reads back what it wrote, and survives nonsense", () => {

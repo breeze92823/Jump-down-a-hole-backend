@@ -1,9 +1,9 @@
 // Copied from the game (src/hole/game.ts) by `npm run sync-rules`. Do not edit here.
-import { AD_REWARD, CONTENT, EGGS, FARM, LAYERS, PET_RULES, TOUGHNESS, WINS_SHOP, WORLDS } from './balance.js'
+import { AD_REWARD, CONTENT, DARE, DIVE, EGGS, FARM, LAYERS, PET_RULES, TOUGHNESS, WINS_SHOP, WORLDS } from './balance.js'
 import type { Line } from './balance.js'
 import { HELP_TEXT, RIG_HELP, challengesOf, discoveriesIn, eggId, eggKind, isEgg, isLevel, isPet, petKind, slotsOf } from './catalog.js'
 import type { EggId, Feat, Help, PetId, Tally } from './catalog.js'
-import { LINE_IDS, divePay, eggPrice, eggSize, eggTier, farmFactor, farmStore, hatchSlot, isWorldEnd, layerContent, layerEnd, lineCap, linePrice, missingFor, niceNumber, petRate, shownDepth, toughnessCap, toughnessGate, toughnessPrice, winsFor } from './economy.js'
+import { LINE_IDS, carryShare, divePay, eggPrice, eggSize, eggTier, farmFactor, farmStore, hatchSlot, isFree, isWorldEnd, layerContent, layerEnd, lineCap, linePrice, missingFor, niceNumber, petRate, readiness, shownDepth, toughnessCap, toughnessGate, toughnessPrice, winsFor } from './economy.js'
 import type { GateNeed, Levels } from './economy.js'
 import { speedOf } from './fall.js'
 
@@ -52,6 +52,7 @@ export interface Save {
   tries: number // knock-outs in a row
   bosses: number // worlds whose boss is beaten
   bossTries: number
+  dares: number // layers with a Daredevil badge, one bit each
   found: string[]
   tools: number // worlds whose tool is owned, one bit each
   tool: number // in the hand, -1 = none
@@ -134,6 +135,8 @@ export interface DiveOutcome {
   found: string[] // new ones
   challenges: number[] // finished by this dive
   beaten: boolean // the boss
+  hits: number // on the boss
+  dare: boolean // a new Daredevil badge
 }
 
 export type GameEvent =
@@ -190,9 +193,26 @@ export function guard(layer: number, hp: number): number {
   return Math.max(0.35, (layer >= 8 ? 1.5 : layer ? 1.15 : 1) + ((layer ? 1.7 : 1.2) * (levels - before)) / (LAYERS[layer].toughness + WEIGHT_AHEAD))
 }
 
+export const isReady = (s: Save, layer: number): boolean => readiness(layer, s.toughness) >= 1
+// How tired the boss is, 0..4.
+export const bossTired = (s: Save): number => (isReady(s, s.layer) ? Math.min(CONTENT.bossTries - 1, s.bossTries) : 0)
+
+// Share of all damage that failed tries take away on the next dive. Only for those who
+// have the weights: going deeper without them is a matter of skill, not of patience.
+export function gritOf(s: Save, layer: number, boss = false): number {
+  const most = DIVE.gritTries - 1
+  if (isFree(layer) && !s.clears[layer]) return Math.min(s.dives, most) * DIVE.firstGrit
+  if (!isReady(s, layer)) return 0
+  if (boss) return Math.min(s.bossTries, most) * DIVE.gritPerTry * 2
+  return Math.min(s.tries, most) * DIVE.gritPerTry
+}
+
 export const petIncome = (p: Pet): number => petRate(petKind(p.id).layer, petKind(p.id).slot, p.size) * (1 + 0.25 * p.stars)
-export const farmPets = (s: Save): Pet[] => s.pets.filter((p) => !s.trips.some((t) => t.n === p.n)).sort((a, b) => petIncome(b) - petIncome(a) || a.n - b.n).slice(0, FARM.pets)
-export const farmRate = (s: Save): number => farmPets(s).reduce((n, p) => n + petIncome(p), 0) * farmFactor(s.lines.farm)
+// What it pays its owner: pets from deeper than the weights are good for hold some back.
+// Starting anew keeps the pets and all they earn.
+export const petPays = (s: Save, p: Pet): number => petIncome(p) * (s.again ? 1 : carryShare(petKind(p.id).layer, s.toughness) ** FARM.carry)
+export const farmPets = (s: Save): Pet[] => s.pets.filter((p) => !s.trips.some((t) => t.n === p.n)).sort((a, b) => petPays(s, b) - petPays(s, a) || a.n - b.n).slice(0, FARM.pets)
+export const farmRate = (s: Save): number => farmPets(s).reduce((n, p) => n + petPays(s, p), 0) * farmFactor(s.lines.farm)
 export function bankAt(s: Save, at: number): number {
   const rate = farmRate(s)
   const store = farmStore(rate)
@@ -201,7 +221,7 @@ export function bankAt(s: Save, at: number): number {
   const seconds = (gone > AWAY_MS ? gone * FARM.offlineRate : gone) / 1000
   return Math.min(store, s.bank + rate * seconds)
 }
-export const freeMoney = (layer: number): number => niceNumber(LAYERS[layer].income * 0.6)
+export const freeMoney = (s: Save): number => niceNumber(LAYERS[s.layer].income * 0.6 * carryShare(s.layer, s.toughness))
 export const teamHelp = (s: Save, help: Help): number => {
   let sum = 0
   for (const n of s.team) {
@@ -216,8 +236,8 @@ export const lootFactor = (s: Save): number => (1 + teamHelp(s, 'coins')) * (1 +
 
 export const challengeDone = (s: Save, layer: number, i: number): boolean => (s.challenges[layer]?.[i] ?? 0) >= challengesOf(layer)[i].goal
 export const challengesDone = (s: Save, layer: number): number => challengesOf(layer).reduce((n, _, i) => n + (challengeDone(s, layer, i) ? 1 : 0), 0)
-export const missing = (s: Save): GateNeed[] => missingFor(s.layer, { checkpoint: s.clears[s.layer] > 0, toughness: s.toughness, challenges: challengesDone(s, s.layer), bossBeaten: s.bosses >= LAYERS[s.layer].world })
-// The boss of the world waits once everything else is done.
+export const missing = (s: Save): GateNeed[] => missingFor(s.layer, { checkpoint: s.clears[s.layer] > 0, bossBeaten: s.bosses >= LAYERS[s.layer].world })
+// The boss of the world waits once its last layer's bottom was reached.
 export const bossWaits = (s: Save): boolean => {
   const need = missing(s)
   return need.length === 1 && need[0] === 'boss'
@@ -261,7 +281,7 @@ export function wildEggs(layer: number, seed: number): WildSeed[] {
 export function newSave(at: number, seed: number): Save {
   return {
     v: 1, seq: 0, rng: seed >>> 0, at, money: 0, wins: 0, toughness: 0, hp: TOUGHNESS.startHp, lines: Object.fromEntries(LINE_IDS.map((id) => [id, 0])) as Levels,
-    layer: 0, start: 0, best: 0, reach: LAYERS.map(() => 0), clears: LAYERS.map(() => 0), challenges: LAYERS.map(() => []), dives: 0, tries: 0, bosses: 0, bossTries: 0, found: [],
+    layer: 0, start: 0, best: 0, reach: LAYERS.map(() => 0), clears: LAYERS.map(() => 0), challenges: LAYERS.map(() => []), dives: 0, tries: 0, bosses: 0, bossTries: 0, dares: 0, found: [],
     tools: 0, tool: -1, shop: 0, bag: Array.from({ length: BAG }, () => null), stations: Array.from({ length: STATION_COUNT }, () => null), pets: [], team: [], trips: [], petCount: 0, dry: 0,
     bank: 0, free: at, goal: 0, trained: 0, rep: 0, next: seed % 2 ** 31, dive: null, over: false, again: 0, guest: false,
   }
@@ -416,14 +436,14 @@ export class Game {
       case 'free': {
         if (at < s.free) return 'too-early'
         settle()
-        const amount = freeMoney(s.layer)
+        const amount = freeMoney(s)
         s.free = at + FREE_MS
         s.money += amount
         this.emit({ type: 'free', amount })
         return null
       }
       case 'bonus': {
-        const amount = freeMoney(s.layer) * (c.crate ? AD_REWARD.crate : AD_REWARD.video)
+        const amount = freeMoney(s) * (c.crate ? AD_REWARD.crate : AD_REWARD.video)
         s.money += amount
         this.emit({ type: 'free', amount })
         return null
@@ -517,7 +537,7 @@ export class Game {
       case 'again': {
         if (!finished(s)) return 'locked'
         const fresh = newSave(at, s.rng)
-        const keep = { seq: s.seq, wins: s.wins, found: s.found, tools: s.tools, tool: s.tool, shop: s.shop, bag: s.bag, stations: s.stations, pets: s.pets, team: s.team, trips: s.trips, petCount: s.petCount, best: s.best, over: true, again: s.again + 1, guest: s.guest, goal: GOALS.length - 1, dives: s.dives }
+        const keep = { seq: s.seq, wins: s.wins, dares: s.dares, found: s.found, tools: s.tools, tool: s.tool, shop: s.shop, bag: s.bag, stations: s.stations, pets: s.pets, team: s.team, trips: s.trips, petCount: s.petCount, best: s.best, over: true, again: s.again + 1, guest: s.guest, goal: GOALS.length - 1, dives: s.dives }
         Object.assign(s, fresh, keep)
         this.emit({ type: 'loaded' })
         return null
@@ -567,7 +587,7 @@ export class Game {
     const kind = boss ? 'boss' : 'push'
     const combo = Math.min(1, c.points / (parOf(layer) * Math.max(0.15, reach)))
     const paid = divePay(layer, s.lines, { kind, reach: boss ? Math.max(reach, c.hits / CONTENT.bossPhases) : reach, combo, knockedOut: out, bounty: c.tally[bounty.id] >= bounty.goal })
-    const money = Math.round(paid * lootFactor(s))
+    const money = Math.round(paid * lootFactor(s) * carryShare(layer, s.toughness))
     let wins = 0
 
     if (!boss) {
@@ -591,6 +611,11 @@ export class Game {
       done.push(i)
       wins += winsFor(layer, 'challenge')
     })
+    const dare = cleared && !s.clears[layer] && !has(s.dares, layer) && readiness(layer, s.toughness) < DARE.badge
+    if (dare) {
+      s.dares |= 1 << layer
+      wins += winsFor(layer, 'dare')
+    }
     if (cleared) {
       const before = masteryOf(s, layer)
       s.clears[layer]++
@@ -630,7 +655,7 @@ export class Game {
     s.dives++
     s.tries = out && !best ? s.tries + 1 : 0
     if (best) s.best = depth
-    this.emit({ type: 'dive', result: { layer, boss, depth, money, wins, out, cleared, best, egg, lost, full, found, challenges: done, beaten } })
+    this.emit({ type: 'dive', result: { layer, boss, depth, money, wins, out, cleared, best, egg, lost, full, found, challenges: done, beaten, hits: c.hits, dare } })
     if (egg && !full) this.emit({ type: 'bag' })
     this.goal('first-dive')
     if (best) this.goal('dive-deeper')
@@ -751,6 +776,7 @@ export function readSave(data: any, at: number): Save | null {
   s.tries = num(data.tries, 0, 1e6)
   s.bosses = num(data.bosses, 0, Math.floor((s.layer + 1) / 4))
   s.bossTries = num(data.bossTries, 0, 1e6)
+  s.dares = num(data.dares, 0, 2 ** LAYERS.length - 1)
   s.found = [...new Set(list(data.found).filter((id) => isDiscovery(id)))]
   s.tools = num(data.tools, 0, 2 ** WORLDS.length - 1)
   s.tool = num(data.tool, -1, WORLDS.length - 1, -1)
