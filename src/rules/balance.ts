@@ -116,6 +116,17 @@ export const DARE = {
   badge: 0.5, // Daredevil: a bottom reached with less than this share of the layer's weights
 }
 
+// --- The way down ----------------------------------------------------------------
+// Every jump starts at the grass. A layer with all its weights is a shortcut: its walls race
+// past in one fast drop. From the first layer whose weights are missing on it is the long way:
+// every layer at full length, one after the other, without a rest that heals.
+export const WAY = {
+  each: 3, // s of the drop per layer...
+  most: 20, // ...and in all
+  pays: 1.7, // x on the Money per second of the drop, against diving the layer after it
+  longest: 600, // s of full layers above the one a player jumps for, at most
+}
+
 // --- Money upgrades ------------------------------------------------------------
 // Strength and Armour share one pool ("toughness"): a layer recommends a SUM of them,
 // so mixing them freely can never leave a player behind.

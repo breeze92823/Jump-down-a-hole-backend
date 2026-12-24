@@ -58,6 +58,23 @@ describe("world room", () => {
     assert.strictEqual(db.docs.get("ann").username, "Annb");
   });
 
+  it("goes on with a long way down after a reload, layer by layer", async () => {
+    const dive = { layer: 1, to: 2, passed: 1, seed: 5, at: Date.now() - 120_000, boss: false, egg: null };
+    const db = fakePlayers([saved("lon", { layer: 2, start: 2, dive })]);
+    __setPlayersForTest(db);
+    const me = await join(await room(), { token: "dev:lon" });
+    await until(() => me.got("save").length);
+    me.game = new Game(me.got("save")[0].save);
+    const report = { fallen: 700, points: 5, tally: { smash: 0, coins: 0, near: 0, perfect: 0, combo: 0, ring: 0, stomp: 0 }, out: false, egg: 0, found: [], hits: 0 };
+    me.play({ do: "leg", ...report });
+    me.play({ do: "end", ...report, fallen: 10, egg: -1 });
+    await until(() => me.got("ok").length === 2);
+    assert.strictEqual(me.got("ok")[1].sum, sumOf(me.game.save));
+    await until(() => db.docs.get("lon")?.save.dives === 1);
+    const { money, dive: now, bag } = db.docs.get("lon").save;
+    assert.ok(money > 0 && now === null && bag[0]);
+  });
+
   it("never takes an id from the client, and stores nothing for a bad token", async () => {
     const db = fakePlayers([saved("vic", { money: 5 })]);
     __setPlayersForTest(db);

@@ -3,7 +3,7 @@ import { AD_REWARD, CONTENT, DARE, DIVE, EGGS, FARM, LAYERS, PET_RULES, TOUGHNES
 import type { Line } from './balance.js'
 import { HELP_TEXT, RIG_HELP, challengesOf, discoveriesIn, eggId, eggKind, isEgg, isLevel, isPet, petKind, slotsOf } from './catalog.js'
 import type { EggId, Feat, Help, PetId, Tally } from './catalog.js'
-import { LINE_IDS, carryShare, divePay, eggPrice, eggSize, eggTier, farmFactor, farmStore, hatchSlot, isFree, isWorldEnd, layerContent, layerEnd, lineCap, linePrice, missingFor, niceNumber, petRate, readiness, shownDepth, toughnessCap, toughnessGate, toughnessPrice, winsFor } from './economy.js'
+import { LINE_IDS, carryShare, divePay, dropPay, eggPrice, eggSize, eggTier, farmFactor, farmStore, hatchSlot, isFree, isWorldEnd, layerContent, layerEnd, lineCap, linePrice, missingFor, niceNumber, petRate, readiness, shownDepth, toughnessCap, toughnessGate, toughnessPrice, wayFrom, winsFor } from './economy.js'
 import type { GateNeed, Levels } from './economy.js'
 import { speedOf } from './fall.js'
 
@@ -32,6 +32,16 @@ export interface Trip {
   until: number // ms
   layer: number
 }
+// A jump under way. The long way down (economy.ts wayFrom) goes through several layers.
+export interface Falling {
+  layer: number // where the player is now
+  to: number // the layer the jump is for
+  passed: number // layers the shortcut drops past before this one; 0 after the first
+  seed: number
+  at: number // ms, when this layer began
+  boss: boolean // waits in `to`
+  egg: Egg | null // carried down from a layer above
+}
 export interface Save {
   v: 1
   seq: number // commands done so far; a repeated one is recognised by it
@@ -43,7 +53,7 @@ export interface Save {
   hp: number // trained max health
   lines: Levels
   layer: number // deepest layer open
-  start: number // the checkpoint chosen to jump from
+  start: number // the layer chosen to jump for
   best: number // m
   reach: number[] // best share of each layer
   clears: number[] // times each layer's end was reached
@@ -70,7 +80,7 @@ export interface Save {
   trained: number
   rep: number // ms of the last lift
   next: number // seed of the next shaft, so it can be built before the jump
-  dive: { layer: number; seed: number; at: number; boss: boolean } | null
+  dive: Falling | null
   over: boolean // the ending was seen
   again: number // times the whole Hole was started anew
   guest: boolean // part of it was played without the server
@@ -93,6 +103,7 @@ export type Command =
   | { do: 'tick' }
   | { do: 'start'; layer: number }
   | { do: 'dive'; boss?: boolean }
+  | ({ do: 'leg' } & DiveReport) // through a layer's bottom, and on into the next
   | ({ do: 'end' } & DiveReport)
   | { do: 'rep' }
   | { do: 'weight' }
@@ -116,7 +127,7 @@ export interface DiveReport {
   points: number // combo points
   tally: Record<Tally | 'stomp', number>
   out: boolean // knocked out
-  egg: number // which of the shaft's eggs came along, -1 = none
+  egg: number // which of this layer's eggs came along, -1 = none (or still the one from above)
   found: string[]
   hits: number // on the boss
 }
@@ -146,6 +157,7 @@ export type GameEvent =
   | { type: 'weight' }
   | { type: 'line'; id: Line }
   | { type: 'goal' }
+  | { type: 'leg'; result: DiveOutcome }
   | { type: 'dive'; result: DiveOutcome }
   | { type: 'opened'; layer: number }
   | { type: 'placed'; station: number; egg: Egg }
@@ -355,8 +367,18 @@ export class Game {
         const boss = c.boss === true
         if (boss && (!bossWaits(s) || s.start !== s.layer)) return 'locked'
         settle()
-        s.dive = { layer: s.start, seed: s.next, at, boss }
+        const from = wayFrom(s.start, s.toughness)
+        s.dive = { layer: from, to: s.start, passed: from, seed: s.next, at, boss, egg: null }
         s.next = Math.floor(this.roll() * 2 ** 31)
+        return null
+      }
+      case 'leg': {
+        if (!s.dive || s.dive.layer >= s.dive.to) return 'no-dive'
+        const bad = this.checkDive(c, at)
+        if (bad) return bad
+        if (c.out === true || c.fallen < LAYERS[s.dive.layer].shaft) return 'not-there'
+        settle()
+        this.passLayer(c, at)
         return null
       }
       case 'end': {
@@ -550,7 +572,8 @@ export class Game {
   // --- Dives ----------------------------------------------------------------------------
   // What cannot have happened. Generous: it stops made-up numbers, not good players.
   private checkDive(c: DiveReport, at: number): string | null {
-    const { layer, at: began, boss } = this.save.dive!
+    const { layer, to, at: began } = this.save.dive!
+    const boss = this.save.dive!.boss && layer === to
     const { shaft } = LAYERS[layer]
     const seconds = (at - began) / 1000 + 1
     if (!real(c.fallen, 0, shaft + 1) || c.fallen > seconds * 48 * speedOf(layer) + 25) return 'too-deep'
@@ -572,10 +595,42 @@ export class Game {
     return null
   }
 
+  // One layer of the long way is behind the player: it pays at once, the fall goes on.
+  private passLayer(c: DiveReport, at: number): void {
+    const s = this.save
+    const d = s.dive!
+    const result = this.settleLayer(c)
+    s.dive = { ...d, layer: d.layer + 1, passed: 0, seed: Math.floor(this.roll() * 2 ** 31), at, egg: result.egg }
+    this.emit({ type: 'leg', result: { ...result, egg: null } })
+  }
+
   private endDive(c: DiveReport): void {
     const s = this.save
-    const { layer, seed, boss } = s.dive!
+    const result = this.settleLayer(c)
     s.dive = null
+    if (result.egg) {
+      if (result.out) {
+        result.lost = result.egg
+        result.egg = null
+      } else {
+        const slot = s.bag.indexOf(null)
+        if (slot < 0) result.full = true
+        else s.bag[slot] = result.egg
+      }
+    }
+    s.dives++
+    s.tries = result.out && !result.best ? s.tries + 1 : 0
+    this.emit({ type: 'dive', result })
+    if (result.egg && !result.full) this.emit({ type: 'bag' })
+    this.goal('first-dive')
+    if (result.best) this.goal('dive-deeper')
+  }
+
+  // What the layer the player is in was worth. `egg` = the one carried now, wherever it is from.
+  private settleLayer(c: DiveReport): DiveOutcome {
+    const s = this.save
+    const { layer, to, seed, passed } = s.dive!
+    const boss = s.dive!.boss && layer === to
     const { shaft, world } = LAYERS[layer]
     const reach = Math.min(1, c.fallen / shaft)
     const out = c.out === true
@@ -587,7 +642,7 @@ export class Game {
     const kind = boss ? 'boss' : 'push'
     const combo = Math.min(1, c.points / (parOf(layer) * Math.max(0.15, reach)))
     const paid = divePay(layer, s.lines, { kind, reach: boss ? Math.max(reach, c.hits / CONTENT.bossPhases) : reach, combo, knockedOut: out, bounty: c.tally[bounty.id] >= bounty.goal })
-    const money = Math.round(paid * lootFactor(s) * carryShare(layer, s.toughness))
+    const money = Math.round(paid * lootFactor(s) * carryShare(layer, s.toughness) * dropPay(layer, passed))
     let wins = 0
 
     if (!boss) {
@@ -636,29 +691,15 @@ export class Game {
     // Someone hides at the end of every world until its book is full.
     if (found.length && isWorldEnd(layer) && allFound(s, world - 1) && !s.pets.some((p) => p.id === `s${world - 1}`)) this.addPet({ n: 0, id: `s${world - 1}`, size: 1.2, stars: 0 })
 
-    let egg: Egg | null = null
-    let lost: Egg | null = null
-    let full = false
+    let egg = s.dive!.egg
     if (c.egg >= 0) {
       const w = wildEggs(layer, seed)[c.egg]
-      const carried: Egg = { id: eggId(layer, w.tier), size: w.size }
-      if (out) lost = carried
-      else {
-        egg = carried
-        const slot = s.bag.indexOf(null)
-        if (slot < 0) full = true
-        else s.bag[slot] = egg
-      }
+      egg = { id: eggId(layer, w.tier), size: w.size }
     }
     s.money += money
     s.wins += wins
-    s.dives++
-    s.tries = out && !best ? s.tries + 1 : 0
     if (best) s.best = depth
-    this.emit({ type: 'dive', result: { layer, boss, depth, money, wins, out, cleared, best, egg, lost, full, found, challenges: done, beaten, hits: c.hits, dare } })
-    if (egg && !full) this.emit({ type: 'bag' })
-    this.goal('first-dive')
-    if (best) this.goal('dive-deeper')
+    return { layer, boss, depth, money, wins, out, cleared, best, egg, lost: null, full: false, found, challenges: done, beaten, hits: c.hits, dare }
   }
 
   private goal(from: Goal): void {
@@ -808,7 +849,11 @@ export function readSave(data: any, at: number): Save | null {
   s.rep = num(data.rep, 0, at)
   s.next = num(data.next, 1, 2 ** 31)
   const d = data.dive
-  if (d && whole(d.layer, 0, s.layer) && whole(d.seed, 0, 2 ** 31) && real(d.at, 0, at)) s.dive = { layer: d.layer, seed: d.seed, at: d.at, boss: d.boss === true }
+  if (d && whole(d.layer, 0, s.layer) && whole(d.seed, 0, 2 ** 31) && real(d.at, 0, at)) {
+    // Jumps from before the way down was one fall have no `to`.
+    const to = num(d.to, d.layer, s.layer, d.layer)
+    s.dive = { layer: d.layer, to, passed: num(d.passed, 0, d.layer), seed: d.seed, at: d.at, boss: d.boss === true, egg: egg(d.egg) }
+  }
   s.over = data.over === true && finished(s)
   s.guest = data.guest === true
   return s

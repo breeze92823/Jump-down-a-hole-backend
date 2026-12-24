@@ -1,5 +1,5 @@
 // Copied from the game (src/hole/economy.ts) by `npm run sync-rules`. Do not edit here.
-import { CONTENT, DARE, DIVE, EGGS, FARM, HOLE_END, LAYERS, LINES, SHARE, TOUGHNESS, WINS, WORLDS } from './balance.js'
+import { CONTENT, DARE, DIVE, EGGS, FARM, HOLE_END, LAYERS, LINES, SHARE, TOUGHNESS, WAY, WINS, WORLDS } from './balance.js'
 import type { Line } from './balance.js'
 
 // The rules behind balance.ts. Pure: no three.js, DOM, physics or clock, so the
@@ -110,6 +110,22 @@ export function carryShare(layer: number, toughness: number): number {
   const longer = (LAYERS[layer].dive + DIVE.resultSeconds) / (dive + DIVE.resultSeconds)
   return Math.min(1, (DARE.carry * longer * income * (LAYERS[own + 1].income / income) ** (index / levels)) / LAYERS[layer].income)
 }
+
+// --- The way down -------------------------------------------------------------------------
+// The first layer that has to be fallen through in full on a jump for `layer`: the first one
+// whose weights are missing, or `layer` itself. All above it are the shortcut.
+export function wayFrom(layer: number, toughness: number): number {
+  let missing = 0
+  while (missing < layer && readiness(missing, toughness) >= 1) missing++
+  let from = layer
+  for (let seconds = 0; from > missing && (seconds += LAYERS[from - 1].dive) <= WAY.longest; ) from--
+  return from
+}
+// How long the drop past `passed` layers takes.
+export const dropSeconds = (passed: number): number => Math.min(WAY.most, passed * WAY.each)
+// x on the pay of the layer after it: the drop pays by the second (WAY.pays), so
+// falling past the old layers never slows a player down.
+export const dropPay = (layer: number, passed: number): number => 1 + (WAY.pays * dropSeconds(passed)) / (LAYERS[layer].dive + DIVE.resultSeconds)
 
 // --- Opening a layer -----------------------------------------------------------------
 // Reaching the bottom is enough, everywhere. Only a world's boss has to be beaten on top.

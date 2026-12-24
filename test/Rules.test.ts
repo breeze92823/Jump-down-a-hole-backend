@@ -1,8 +1,8 @@
 import assert from "assert";
 
-import { LAYERS, WORLDS } from "../src/rules/balance.js";
+import { LAYERS, WAY, WORLDS } from "../src/rules/balance.js";
 import { challengesOf } from "../src/rules/catalog.js";
-import { carryShare, missingFor, readiness, restAt, strainAt, toughnessGate } from "../src/rules/economy.js";
+import { carryShare, dropPay, dropSeconds, missingFor, readiness, restAt, strainAt, toughnessGate, wayFrom } from "../src/rules/economy.js";
 import { Game, bankAt, bossTired, bossWaits, challengesDone, farmRate, fromOldSaves, gritOf, hpCap, newSave, readSave, sumOf, wildEggs, type Command, type DiveReport, type Save } from "../src/rules/game.js";
 
 const T = 1_800_000_000_000;
@@ -11,11 +11,17 @@ function fresh(seed = 7) {
   const g = new Game(newSave(T, seed));
   let at = T;
   const run = (c: Command, later = 1000) => g.run(c, (at += later));
+  // Jumps, and falls through whatever has no shortcut before the layer it is for.
   const dive = (more: Partial<DiveReport> = {}, seconds = 60) => {
     assert.strictEqual(run({ do: "dive" }), null);
+    legs();
     return run({ do: "end", ...report(more) }, seconds * 1000);
   };
-  return { g, s: () => g.save, run, dive, now: () => at };
+  function legs() {
+    const none = { smash: 0, coins: 0, near: 0, perfect: 0, combo: 0, ring: 0, stomp: 0 };
+    for (let d = g.save.dive!; d.layer < d.to; d = g.save.dive!) assert.strictEqual(run({ do: "leg", ...report({ fallen: LAYERS[d.layer].shaft, tally: none, points: 0 }) }, 200_000), null);
+  }
+  return { g, s: () => g.save, run, dive, legs, now: () => at };
 }
 
 describe("rules", () => {
@@ -135,12 +141,73 @@ describe("rules", () => {
     p.dive({ fallen: LAYERS[3].shaft, tally: none }, 200);
     assert.strictEqual(p.s().layer, 3);
     assert.strictEqual(p.run({ do: "dive", boss: true }), null);
+    assert.ok(p.run({ do: "end", ...report({ hits: 3 }) }, 60_000), "the boss is not in the layers above it");
+    p.legs();
     assert.strictEqual(p.run({ do: "end", ...report({ fallen: 300, hits: 3, tally: none }) }, 60_000), null);
     assert.deepStrictEqual([p.s().layer, p.s().bosses, p.s().toughness], [4, 1, 0]);
     for (let layer = 0; layer < LAYERS.length; layer++) {
       assert.deepStrictEqual(missingFor(layer, { checkpoint: false, bossBeaten: false }), ["checkpoint", ...(layer % 4 === 3 ? ["boss"] : [])]);
       assert.deepStrictEqual(missingFor(layer, { checkpoint: true, bossBeaten: true }), []);
     }
+  });
+
+  it("makes every layer with all its weights a shortcut, and only those", () => {
+    for (let layer = 0; layer < LAYERS.length; layer++) {
+      const before = layer ? toughnessGate(layer - 1) : 0;
+      assert.strictEqual(wayFrom(layer, before), layer, "straight there");
+      for (let t = 0; t < before; t++) {
+        const from = wayFrom(layer, t);
+        const seconds = LAYERS.slice(from, layer).reduce((n, l) => n + l.dive, 0);
+        assert.ok(from <= layer && seconds <= WAY.longest);
+        if (layer > 1) assert.ok(from < layer, "a missing weight closes it");
+        // Everything skipped has its weights, or the way would be too long.
+        if (from && readiness(from - 1, t) < 1) assert.ok(seconds + LAYERS[from - 1].dive > WAY.longest);
+      }
+      assert.ok(dropSeconds(layer) <= WAY.most && dropPay(layer, layer) >= 1);
+    }
+    assert.strictEqual(wayFrom(1, 0), 1, "Root Hollow never needs weights");
+  });
+
+  it("falls the long way layer by layer, pays each, and carries the egg", () => {
+    const p = fresh();
+    const seen: string[] = [];
+    p.g.on((e) => (e.type === "leg" || e.type === "dive") && seen.push(`${e.type}${e.result.layer}`));
+    Object.assign(p.s(), { layer: 3, start: 3, clears: LAYERS.map((_, i) => (i < 3 ? 1 : 0)) });
+    assert.strictEqual(p.run({ do: "dive" }), null);
+    assert.deepStrictEqual([p.s().dive!.layer, p.s().dive!.to, p.s().dive!.passed], [1, 3, 1]);
+    const bottom = report({ fallen: LAYERS[1].shaft, egg: 0 });
+    const before = structuredClone(p.s());
+    for (const bad of [{ fallen: 600 }, { out: true }, { hits: 3 }, { egg: 400 }]) assert.ok(p.run({ do: "leg", ...bottom, ...bad }, 100_000), JSON.stringify(bad));
+    assert.ok(new Game(structuredClone(before)).run({ do: "leg", ...bottom }, before.at + 2000), "nobody falls 700 m in 2 s");
+    assert.strictEqual(p.run({ do: "leg", ...bottom }, 100_000), null);
+    const paid = p.s().money;
+    assert.ok(paid > 0);
+    assert.deepStrictEqual([p.s().dive!.layer, p.s().dive!.passed, p.s().dives, p.s().bag[0]], [2, 0, 0, null]);
+    assert.strictEqual(p.s().dive!.egg!.id.split("-")[0], "e1");
+    // It survives a reload, and the server and the browser roll the same next shaft.
+    assert.deepStrictEqual(readSave(JSON.parse(JSON.stringify(p.s())), p.now())!.dive, p.s().dive);
+    assert.strictEqual(p.run({ do: "leg", ...report({ fallen: LAYERS[2].shaft }) }, 200_000), null);
+    assert.ok(p.run({ do: "leg", ...report({ fallen: LAYERS[3].shaft }) }, 200_000), "the last one is ended, not passed");
+    assert.strictEqual(p.run({ do: "end", ...report() }, 60_000), null);
+    assert.deepStrictEqual([seen, p.s().dives, p.s().layer, p.s().dive], [["leg1", "leg2", "dive3"], 1, 3, null]);
+    assert.ok(p.s().money > paid);
+    assert.strictEqual(p.s().bag[0]!.id.split("-")[0], "e1");
+    // Knocked out: the egg is lost, the Money of the layers passed is not.
+    p.run({ do: "dive" });
+    p.run({ do: "leg", ...bottom }, 100_000);
+    const kept = p.s().money;
+    p.run({ do: "end", ...report({ out: true }) }, 60_000);
+    assert.ok(p.s().money > kept);
+    assert.strictEqual(p.s().bag.filter(Boolean).length, 1);
+    // With the weights it is a shortcut again.
+    p.s().toughness = toughnessGate(2);
+    p.run({ do: "dive" });
+    assert.deepStrictEqual([p.s().dive!.layer, p.s().dive!.passed], [3, 3]);
+  });
+
+  it("reads a jump saved before there was a long way", () => {
+    const old: any = { ...newSave(T, 3), layer: 2, start: 2, dive: { layer: 2, seed: 5, at: T - 1000, boss: false } };
+    assert.deepStrictEqual(readSave(old, T)!.dive, { layer: 2, to: 2, passed: 0, seed: 5, at: T - 1000, boss: false, egg: null });
   });
 
   it("goes on paying for challenges left behind", () => {
@@ -183,8 +250,10 @@ describe("rules", () => {
     const paid = (toughness: number) => {
       const p = fresh();
       Object.assign(p.s(), { layer: 2, start: 2, clears: LAYERS.map((_, i) => (i < 2 ? 1 : 0)), toughness });
+      let money = 0; // of that layer alone, not of those on the way
+      p.g.on((e) => e.type === "dive" && (money = e.result.money));
       p.dive({ fallen: 600 }, 200);
-      return p.s().money;
+      return money;
     };
     assert.ok(paid(0) < paid(2) && paid(2) < paid(12) && paid(12) === paid(22));
     const p = fresh();
